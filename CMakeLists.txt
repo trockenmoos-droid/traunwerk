@@ -80,9 +80,13 @@ target_compile_definitions(Traunwerk PUBLIC
     JUCE_DISPLAY_SPLASH_SCREEN=0
     JUCE_REPORT_APP_USAGE=0
     JUCE_STRICT_REFCOUNTEDPOINTER=1
-    JUCE_JACK=1
-    JUCE_ALSA=1
 )
+
+# JACK and ALSA exist only on Linux (JUCE 8.0.15 compiles the JACK backend
+# on Windows too when asked, and then needs jack.h)
+if(UNIX AND NOT APPLE)
+    target_compile_definitions(Traunwerk PUBLIC JUCE_JACK=1 JUCE_ALSA=1)
+endif()
 
 target_link_libraries(Traunwerk PRIVATE
     juce::juce_audio_utils
