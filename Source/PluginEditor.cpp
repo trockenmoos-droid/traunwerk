@@ -80,6 +80,16 @@ juce::Rectangle<float> StepGrid::lockRect (int v) const
     return { (float) (nameW - 22), (float) (headerH + v * rowH + 6), 16.0f, 16.0f };
 }
 
+juce::Rectangle<float> StepGrid::muteRect (int v) const
+{
+    return { (float) (nameW - 60), (float) (headerH + v * rowH + 7), 16.0f, 14.0f };
+}
+
+juce::Rectangle<float> StepGrid::soloRect (int v) const
+{
+    return { (float) (nameW - 41), (float) (headerH + v * rowH + 7), 16.0f, 14.0f };
+}
+
 void StepGrid::paint (juce::Graphics& g)
 {
     // header: step numbers and the ABDRUCK groove as small displaced ticks
@@ -126,7 +136,7 @@ void StepGrid::paint (juce::Graphics& g)
         const auto srcName = proc.getVoiceSourceName (v);
         g.setColour (twc::dim);
         g.setFont (font (8.5f, 0.1f));
-        g.drawText (srcName.isEmpty() ? "intern" : srcName, 8, y + 21, nameW - 34, 10, juce::Justification::centredLeft, true);
+        g.drawText (srcName.isEmpty() ? "intern" : srcName, 8, y + 21, nameW - 16, 10, juce::Justification::centredLeft, true);
         const float w = proc.engine.getWear (v);
         g.setColour (twc::line);
         g.fillRect (8.0f, (float) y + 33.0f, (float) nameW - 30.0f, 2.0f);
@@ -142,6 +152,21 @@ void StepGrid::paint (juce::Graphics& g)
                                juce::MathConstants<float>::halfPi, true);
         g.strokePath (shackle, juce::PathStrokeType (1.0f));
         if (locked) g.fillRoundedRectangle (lr.withTrimmedTop (6.0f).reduced (2.0f, 0.0f), 1.5f);
+
+        // MUTE / SOLO
+        const bool muted = proc.isMuted (v), soloed = proc.isSoloed (v);
+        auto drawToggle = [&g] (juce::Rectangle<float> r, const char* txt, bool on, juce::Colour c)
+        {
+            g.setColour (on ? c : twc::dim.withAlpha (0.45f));
+            if (on) g.fillRoundedRectangle (r, 2.0f);
+            else    g.drawRoundedRectangle (r, 2.0f, 1.0f);
+            g.setColour (on ? twc::bg : twc::dim);
+            g.setFont (font (9.0f, 0.0f));
+            g.drawText (txt, r, juce::Justification::centred);
+        };
+        drawToggle (muteRect (v), "M", muted, twc::sand);
+        drawToggle (soloRect (v), "S", soloed, twc::accent);
+        const bool audible = proc.isAudible (v);
 
         // cells
         for (int c = 0; c < numSteps; ++c)
@@ -178,6 +203,12 @@ void StepGrid::paint (juce::Graphics& g)
             g.drawRoundedRectangle (r, 2.0f, play == c ? 1.4f : 0.8f);
         }
 
+        if (! audible)
+        {
+            g.setColour (twc::bg.withAlpha (0.55f));
+            g.fillRect (juce::Rectangle<float> (cellRect (v, 0).getX(), (float) y, cellRect (v, numSteps - 1).getRight() - cellRect (v, 0).getX(), (float) rowH));
+        }
+
         // length marker
         const auto lastR = cellRect (v, len - 1);
         g.setColour (twc::accent.withAlpha (len < numSteps ? 0.8f : 0.25f));
@@ -205,6 +236,8 @@ void StepGrid::mouseDown (const juce::MouseEvent& e)
             repaint();
             return;
         }
+        if (muteRect (v).expanded (2.0f).contains (e.position)) { proc.toggleMute (v); repaint(); return; }
+        if (soloRect (v).expanded (2.0f).contains (e.position)) { proc.toggleSolo (v); repaint(); return; }
         if (e.mods.isPopupMenu())
         {
             juce::PopupMenu m;
@@ -212,8 +245,13 @@ void StepGrid::mouseDown (const juce::MouseEvent& e)
             m.addItem (2, "Built-in sound");
             m.addItem (3, proc.isLocked (v) ? "Unlock (SCHUTZ off)" : "Lock (SCHUTZ)");
             m.addItem (4, "Clear row");
+            m.addSeparator();
+            m.addItem (5, "Mute", true, proc.isMuted (v));
+            m.addItem (6, "Solo", true, proc.isSoloed (v));
             m.showMenuAsync (juce::PopupMenu::Options(), [this, v] (int r)
             {
+                if (r == 5) proc.toggleMute (v);
+                if (r == 6) proc.toggleSolo (v);
                 if (r == 1 && onLoadSample) onLoadSample (v);
                 if (r == 2) proc.resetVoiceSample (v);
                 if (r == 3) proc.setLocked (v, ! proc.isLocked (v));

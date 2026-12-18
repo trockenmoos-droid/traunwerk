@@ -30,6 +30,8 @@ DrumEngine::DrumEngine()
     juce::Random r (0x7a0b);
     for (auto& d : driftDir) d = r.nextBool() ? 1.0f : -1.0f;
     compostLastAnchor.fill (-1);
+    gainTarget.fill (1.0f);
+    gainNow.fill (1.0f);
 }
 
 void DrumEngine::prepare (double sampleRate, int maxBlock)
@@ -52,6 +54,7 @@ void DrumEngine::reset()
     compostAbs = 0;
     compostFilled = 0;
     compostLastAnchor.fill (-1);
+    gainNow = gainTarget;      // start at the current mute/solo state, no fade
 }
 
 void DrumEngine::setSource (int voice, SourcePtr src)
@@ -66,6 +69,14 @@ SourcePtr DrumEngine::getSource (int voice) const
     const juce::SpinLock::ScopedLockType sl (pendingLock);
     if (pendingFlag[(size_t) voice]) return pending[(size_t) voice];
     return sources[(size_t) voice];
+}
+
+void DrumEngine::syncSources()
+{
+    const juce::SpinLock::ScopedTryLockType tl (pendingLock);
+    if (tl.isLocked())
+        for (size_t v = 0; v < pending.size(); ++v)
+            if (pendingFlag[v]) { sources[v] = pending[v]; pending[v].reset(); pendingFlag[v] = false; }
 }
 
 void DrumEngine::pushGrainDot (const GrainDot& d)
@@ -334,12 +345,7 @@ void DrumEngine::renderHit (Hit& h, float* L, float* R, int n)
 void DrumEngine::render (float* L, float* R, int numSamples,
                          const std::array<VoiceSettings, tw::numVoices>& settings)
 {
-    {
-        const juce::SpinLock::ScopedTryLockType tl (pendingLock);
-        if (tl.isLocked())
-            for (size_t v = 0; v < pending.size(); ++v)
-                if (pendingFlag[v]) { sources[v] = pending[v]; pending[v].reset(); pendingFlag[v] = false; }
-    }
+    syncSources();
 
     if (freshRequested.exchange (false))
     {
@@ -378,7 +384,10 @@ void DrumEngine::render (float* L, float* R, int numSamples,
                                                       * std::pow (0.12f, wear[(size_t) v]));
             const float hpHz = s.tone > 0.0f ? 20.0f * std::pow (200.0f, s.tone) : 0.0f;
             if (! any && std::abs (filt[(size_t) v][0].s2) < 1.0e-6f && std::abs (filt[(size_t) v][2].s1) < 1.0e-6f)
+            {
+                gainNow[(size_t) v] = gainTarget[(size_t) v];
                 continue;
+            }
 
             auto svfCoeffs = [this] (float fc, float& a1, float& a2, float& a3, float& g)
             {
@@ -423,8 +432,24 @@ void DrumEngine::render (float* L, float* R, int numSamples,
                 }
             }
 
-            juce::FloatVectorOperations::add (L + done, vl, n);
-            juce::FloatVectorOperations::add (R + done, vr, n);
+            // MUTE / SOLO: a short ramp, and tails are cut too, like a mixer
+            float& g = gainNow[(size_t) v];
+            const float tgt = gainTarget[(size_t) v];
+            if (g == 1.0f && tgt == 1.0f)
+            {
+                juce::FloatVectorOperations::add (L + done, vl, n);
+                juce::FloatVectorOperations::add (R + done, vr, n);
+            }
+            else
+            {
+                const float stepG = 1.0f / (0.005f * (float) sr);
+                for (int i = 0; i < n; ++i)
+                {
+                    g = g < tgt ? juce::jmin (tgt, g + stepG) : juce::jmax (tgt, g - stepG);
+                    L[done + i] += vl[i] * g;
+                    R[done + i] += vr[i] * g;
+                }
+            }
         }
 
         // write this block's output into the compost

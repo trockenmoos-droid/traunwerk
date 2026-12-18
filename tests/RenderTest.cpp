@@ -137,6 +137,7 @@ int main (int argc, char** argv)
     auto proc = std::make_unique<TraunwerkProcessor>();
     proc->setPlayHead (&head);
     proc->setPlayConfigDetails (0, 2, sr, block);
+    proc->setRandomSeed (0x7ac0);   // reproducible run; the plugin itself seeds randomly
 
     // ---------------------------------------------------------------------
     std::printf ("\n== presets ==\n");
@@ -508,6 +509,118 @@ int main (int argc, char** argv)
         std::printf ("  preset %s: peak %.3f rms %.4f cpu %.1f%%\n", presets[(size_t) tp].name, out.getMagnitude (0, out.getNumSamples()), rms (out), cpu * 100.0);
         check (finite (out) && out.getMagnitude (0, out.getNumSamples()) <= 1.0f && rms (out) > 0.02f, "Traunfall preset plays cleanly");
         writeWav (out, outDir.getChildFile ("10_traunfall_16bars.wav"));
+    }
+
+    // ---------------------------------------------------------------------
+    std::printf ("\n== MUTE / SOLO ==\n");
+    {
+        auto level = [&] (std::function<void()> setupFn)
+        {
+            prep (*proc, head, 0);
+            proc->clearPattern();
+            proc->setParam (id::feed, 0.0f);
+            for (int st = 0; st < numSteps; st += 4) proc->setStep (0, st, 1);   // kick
+            for (int st = 2; st < numSteps; st += 4) proc->setStep (3, st, 1);   // hat
+            setupFn();
+            const auto out = render (*proc, head, 4.0);
+            for (int v = 0; v < numVoices; ++v) { proc->setParam (muteId (v), 0.0f); proc->setParam (soloId (v), 0.0f); }
+            return rms (out, (int) sr, out.getNumSamples() - (int) sr);
+        };
+        const float both  = level ([] {});
+        const float noKick = level ([&] { proc->setParam (muteId (0), 1.0f); });
+        const float hatSolo = level ([&] { proc->setParam (soloId (3), 1.0f); });
+        const float allMute = level ([&] { for (int v = 0; v < numVoices; ++v) proc->setParam (muteId (v), 1.0f); });
+        const float soloWins = level ([&] { proc->setParam (muteId (3), 1.0f); proc->setParam (soloId (3), 1.0f); });
+        std::printf ("  rms: kick+hat %.4f | kick muted %.4f | hat solo %.4f | all muted %.6f | hat muted+solo %.4f\n",
+                     both, noKick, hatSolo, allMute, soloWins);
+        check (noKick < both * 0.7f && std::abs (noKick - hatSolo) < 0.3f * hatSolo, "mute removes the kick, solo leaves only the hat");
+        check (allMute < 1.0e-4f, "all muted is silent");
+        check (std::abs (soloWins - hatSolo) < 0.3f * hatSolo, "solo wins over mute");
+    }
+
+    // ---------------------------------------------------------------------
+    std::printf ("\n== samples travel with the project ==\n");
+    {
+        // write a test sample, load it into SNARE, save, delete the file, restore elsewhere
+        const auto f = outDir.getChildFile ("tmp_snare.wav");
+        {
+            juce::AudioBuffer<float> b (2, (int) (sr * 0.4));
+            for (int i = 0; i < b.getNumSamples(); ++i)
+            {
+                const float x = std::sin (6.2832f * 233.0f * i / (float) sr) * std::exp (-i / (float) (sr * 0.08));
+                b.setSample (0, i, x * 0.7f); b.setSample (1, i, x * 0.7f);
+            }
+            writeWav (b, f);
+        }
+        prep (*proc, head, 0);
+        for (int v = 0; v < numVoices; ++v) proc->resetVoiceSample (v);   // only the SNARE carries a sample
+        check (proc->loadVoiceSample (1, f), "sample loaded");
+        juce::MemoryBlock mb;
+        proc->getStateInformation (mb);
+        f.deleteFile();
+        std::printf ("  project state: %.1f kB\n", mb.getSize() / 1024.0);
+
+        auto snareRender = [&] (TraunwerkProcessor& p)
+        {
+            TestHead h; h.playing = false;
+            p.setPlayHead (&h);
+            p.setRandomSeed (5);
+            p.prepareToPlay (sr, block);
+            juce::AudioBuffer<float> buf (2, block), out (2, block * 20);
+            juce::MidiBuffer midi;
+            midi.addEvent (juce::MidiMessage::noteOn (10, 38, (juce::uint8) 120), 0);
+            for (int b = 0; b < 20; ++b) { p.processBlock (buf, midi); midi.clear(); for (int c = 0; c < 2; ++c) out.copyFrom (c, b * block, buf, c, 0, block); }
+            p.setPlayHead (&p == proc.get() ? &head : nullptr);
+            return out;
+        };
+        TraunwerkProcessor other;
+        other.setStateInformation (mb.getData(), (int) mb.getSize());
+        const auto name = other.getVoiceSourceName (1);
+        std::printf ("  restored SNARE source: \"%s\" (file deleted before restore)\n", name.toRawUTF8());
+        check (name == "tmp_snare", "sample restored from the project, not from disk");
+        const auto a = snareRender (*proc), b = snareRender (other);
+        juce::AudioBuffer<float> d (1, a.getNumSamples());
+        d.copyFrom (0, 0, a, 0, 0, a.getNumSamples());
+        d.addFrom (0, 0, b, 0, 0, a.getNumSamples(), -1.0f);
+        const float rel = d.getRMSLevel (0, 0, a.getNumSamples()) / juce::jmax (1.0e-6f, a.getRMSLevel (0, 0, a.getNumSamples()));
+        std::printf ("  difference original vs restored hit: %.5f of signal (24-bit FLAC)\n", rel);
+        check (rel < 1.0e-3f, "restored sound identical within 24-bit precision");
+        {
+            TraunwerkProcessor fresh;
+            const auto f1 = snareRender (fresh), f2 = snareRender (fresh);
+            check (std::abs (f1.getSample (0, 1) - f2.getSample (0, 1)) < 1.0e-6f && f1.getMagnitude (0, 0, block) > 0.01f,
+                   "a fresh instance sounds on its first note, with no gain bump after prepare");
+        }
+
+        // a damaged payload must not play as the user's sample
+        auto xml = juce::AudioProcessor::getXmlFromBinary (mb.getData(), (int) mb.getSize());
+        auto st = juce::ValueTree::fromXml (*xml);
+        auto s0 = st.getChildWithName ("TW").getChildWithName ("SAMPLES").getChild (0);
+        auto data = s0["data"].toString();
+        s0.setProperty ("data", data.substring (0, data.length() / 2) + "AAAA" + data.substring (data.length() / 2 + 4), nullptr);
+        juce::MemoryBlock bad;
+        juce::AudioProcessor::copyXmlToBinary (*st.createXml(), bad);
+        TraunwerkProcessor third;
+        third.setStateInformation (bad.getData(), (int) bad.getSize());
+        std::printf ("  damaged payload restores as: \"%s\"\n", third.getVoiceSourceName (1).toRawUTF8());
+        check (third.getVoiceSourceName (1).endsWith ("(not restored)"), "damage detected and labelled");
+        juce::MemoryBlock again;
+        third.getStateInformation (again);
+        check (again.getSize() > mb.getSize() / 2, "saving the damaged project keeps the payload");
+
+        // ABDRUCK slices travel too
+        prep (*proc, head, 0);
+        const auto loop = outDir.getChildFile ("01_moos_minimal.wav");
+        proc->loadAbdruck (loop);
+        juce::MemoryBlock ab;
+        proc->getStateInformation (ab);
+        TraunwerkProcessor fourth;
+        fourth.setStateInformation (ab.getData(), (int) ab.getSize());
+        int same = 0;
+        for (int v = 0; v < numVoices; ++v) if (fourth.getVoiceSourceName (v) == proc->getVoiceSourceName (v)) ++same;
+        std::printf ("  ABDRUCK project: %.1f kB, %d/8 voices restored, label \"%s\"\n", ab.getSize() / 1024.0, same, fourth.getAbdruckName().toRawUTF8());
+        check (same == numVoices && fourth.getAbdruckName() == proc->getAbdruckName(), "ABDRUCK kit restored without the recording");
+        for (int v = 0; v < numVoices; ++v) proc->resetVoiceSample (v);
     }
 
     // ---------------------------------------------------------------------

@@ -24,12 +24,14 @@ wear out, and a kit that slowly feeds on its own output.
 | **BROTKRUMEN** | WÜRFELN randomises pattern (MUSTER), sound (KLANG) or both plus the network (ALLES), using musical templates per voice. Every throw leaves a crumb on the trail. Drag along the trail to **morph** between crumbs (sound blends continuously, steps switch half-way). |
 | **TRAUNFALL** (switchable) | Time that breaks, named after the Traun rapids that salt boats once had to shoot. **WARP** bends time inside each bar: the 16ths stretch and rush along a curve that changes from bar to bar, while every downbeat stays exactly on the host grid (measured: 0.02 ms error, no steps lost or doubled). **STOTTERN** turns hits into ratchets of 2–6, even, rushing or bunched, rising or fading. **UMSCHICHTEN** makes rows read their pattern from shifted or random positions. **ZERFASERN** gives every hit its own small variation of pitch, grain, density, decay, scan and pan. Off = exactly the straight machine. The display shows the straight grid above the bent one. |
 | **SCHUTZ** | The padlock on each row protects a voice from the randomizer, the trail, erosion and Abdruck. Sand doesn't fall there either. |
+| **MUTE / SOLO** | M and S on every row (also in the row's right-click menu), automatable from the DAW. Solo wins over mute. Like a mixer, they act on the sound only: a muted voice keeps sending spores and collecting sand, so the network and the avalanches keep running underneath. Switching fades over 5 ms. |
 | **Polymeter** | Each row has its own length (shift-click a step, or right-click → length). |
 
 ### Grid
 - Click a step: off → hit → accent. Alt-click sets an accent directly. Drag to paint.
 - Click a voice name to select it (and hear it). Right-click it to load a sample, return to the built-in sound, lock it or clear the row.
 - Drop an audio file onto a row to load it into that voice (leading silence is trimmed so ANSCHLAG lands on the transient).
+- **Samples travel with the project.** Loaded samples and the ABDRUCK kit are saved inside the project (FLAC, 24 bit, with a checksum). Moving or deleting the original files doesn't matter, and a project opened on another computer sounds the same. If saved audio were ever damaged, the voice falls back to its built-in sound and is labelled "(not restored)" rather than playing garbage.
 
 ### Sync & MIDI
 - Follows the host transport. Without a running host (or in the standalone), use PLAY and the BPM slider.
@@ -38,7 +40,7 @@ wear out, and a kit that slowly feeds on its own output.
 ### Presets
 Init · Moos Minimal · Trommelweiber · Sägewerk Steeg · Glöckler · Lawinenhang · Myzelgeflecht · Kompost · Krippenstein Breaks · Traunfall
 
-The built-in kit is synthesised in code, so there are no sample files to ship. Loaded samples are referenced by path in the project, not embedded.
+The built-in kit is synthesised in code, so there are no sample files to ship.
 
 ## Build
 
@@ -47,7 +49,7 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release --parallel
 ```
 
-JUCE 8.0.4 is fetched automatically. Formats per platform: VST3 + Standalone everywhere, AU on macOS, LV2 on Linux. `.github/workflows/build.yml` builds Windows, macOS (universal) and Linux on every push. A `v*` tag attaches zips to a GitHub release. Platform notes are the same as for [Sporalia](https://github.com/trockenmoos-droid/sporalia#build) (unsigned macOS builds: right-click → Open, or `xattr -dr com.apple.quarantine Traunwerk.vst3`).
+JUCE 8.0.15 is fetched automatically (or point `-DTRAUNWERK_JUCE_PATH=` at a local checkout). macOS builds run on macOS 26 as universal binaries (Apple Silicon + Intel, macOS 11 or later) and are ad-hoc signed so Apple Silicon hosts load them. On every platform CI loads the built VST3 the way a DAW does (`tests/HostCheck.cpp`). Formats per platform: VST3 + Standalone everywhere, AU on macOS, LV2 on Linux. `.github/workflows/build.yml` builds Windows, macOS (universal) and Linux on every push. A `v*` tag publishes one zip per platform as a GitHub release. Platform notes are the same as for [Sporalia](https://github.com/trockenmoos-droid/sporalia#build) (unsigned macOS builds: right-click → Open, or `xattr -dr com.apple.quarantine Traunwerk.vst3`).
 
 ## Test
 

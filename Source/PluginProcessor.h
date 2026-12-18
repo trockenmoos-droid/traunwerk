@@ -89,8 +89,9 @@ public:
     void resetVoiceSample (int v);
     juce::String getVoiceSourceName (int v) const;
     bool loadAbdruck (const juce::File&);
-    juce::String getAbdruckName() const      { return abdruckFile.getFileNameWithoutExtension(); }
-    juce::String getAbdruckInfo() const      { return abdruckInfo; }
+    juce::String getAbdruckName() const      { const juce::ScopedLock sl (storeLock); return abdruckName; }
+    juce::String getAbdruckInfo() const      { const juce::ScopedLock sl (storeLock); return abdruckInfo; }
+    juce::String getVoiceSourcePath (int v) const;
 
     // ---- BROTKRUMEN randomizer --------------------------------------------
     void randomize();
@@ -105,6 +106,15 @@ public:
     int selectedVoice = 0;   // editor state, kept here so it survives reopening
 
     void setParam (const juce::String& paramId, float plainValue);
+
+    bool isMuted (int v) const               { return mutePtr[(size_t) v]->load() > 0.5f; }
+    bool isSoloed (int v) const              { return soloPtr[(size_t) v]->load() > 0.5f; }
+    bool isAudible (int v) const;
+    void toggleMute (int v);
+    void toggleSolo (int v);
+
+    /** Fixes every random generator (for reproducible test renders). */
+    void setRandomSeed (juce::int64 seed);
 
 private:
     static juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
@@ -149,7 +159,9 @@ private:
     std::array<VoiceSettings, tw::numVoices> settings {};
     std::vector<Event> events;
     std::vector<Spore> spores;
-    juce::Random rng { 0x7ac0 };
+    juce::Random rng;           // audio thread
+    juce::Random trailRng;      // message thread (randomizer)
+    std::array<std::atomic<float>*, tw::numVoices> mutePtr {}, soloPtr {};
     double sr = 48000.0;
     int64_t absSample = 0;
     int64_t lastStep = -1;
@@ -193,12 +205,29 @@ private:
 
     // sources
     juce::AudioFormatManager formatManager;
-    std::array<juce::File, tw::numVoices> voiceFiles;
+    /** A sound that is not the built-in one, kept the way it goes into the
+        project: FLAC (24 bit) plus a checksum, so it travels with the song. */
+    struct StoredSample
+    {
+        bool user = false;
+        juce::String name, path;
+        double rate = 48000.0;
+        juce::MemoryBlock flac;
+        juce::uint64 checksum = 0;
+    };
+    void installUserSource (int v, juce::AudioBuffer<float>&& audio, double rate,
+                            const juce::String& name, const juce::String& path);
+    void restoreStoredSamples (const juce::ValueTree& samples);
+    static juce::MemoryBlock encodeFlac (const juce::AudioBuffer<float>&, double rate);
+    static bool decodeFlac (const juce::MemoryBlock&, juce::AudioBuffer<float>&, double& rate);
+    static juce::uint64 checksumOf (const juce::MemoryBlock&);
+
+    juce::CriticalSection storeLock;          // hosts may save/restore from their own thread
+    std::array<StoredSample, tw::numVoices> stored;
     std::array<SourcePtr, tw::numVoices> builtIn;
     std::vector<SourcePtr> keepAlive;
-    juce::File abdruckFile;
+    juce::String abdruckName, abdruckInfo;
     double abdruckRate = 48000.0;
-    juce::String abdruckInfo;
 
     // trail
     std::vector<Snapshot> trail;

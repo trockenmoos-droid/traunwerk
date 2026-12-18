@@ -53,6 +53,8 @@ TraunwerkProcessor::TraunwerkProcessor()
     {
         for (int p = 0; p < numVoiceParams; ++p)
             vp[(size_t) v][(size_t) p] = apvts.getRawParameterValue (voiceParamId (v, p));
+        mutePtr[(size_t) v] = apvts.getRawParameterValue (muteId (v));
+        soloPtr[(size_t) v] = apvts.getRawParameterValue (soloId (v));
 
         for (int s = 0; s < numSteps; ++s)
         {
@@ -118,6 +120,10 @@ juce::AudioProcessorValueTreeState::ParameterLayout TraunwerkProcessor::createLa
                 rangeFor (s), voiceDefault (v, p),
                 juce::AudioParameterFloatAttributes().withLabel (s.unit)));
         }
+        group->addChild (std::make_unique<juce::AudioParameterBool> (juce::ParameterID { muteId (v), 1 },
+                                                                     juce::String (voiceNames[v]) + " MUTE", false));
+        group->addChild (std::make_unique<juce::AudioParameterBool> (juce::ParameterID { soloId (v), 1 },
+                                                                     juce::String (voiceNames[v]) + " SOLO", false));
         layout.add (std::move (group));
     }
 
@@ -166,6 +172,23 @@ void TraunwerkProcessor::setParam (const juce::String& paramId, float plain)
     }
 }
 
+bool TraunwerkProcessor::isAudible (int v) const
+{
+    bool anySolo = false;
+    for (int i = 0; i < numVoices; ++i) anySolo = anySolo || isSoloed (i);
+    return anySolo ? isSoloed (v) : ! isMuted (v);
+}
+
+void TraunwerkProcessor::toggleMute (int v) { setParam (muteId (v), isMuted (v) ? 0.0f : 1.0f); }
+void TraunwerkProcessor::toggleSolo (int v) { setParam (soloId (v), isSoloed (v) ? 0.0f : 1.0f); }
+
+void TraunwerkProcessor::setRandomSeed (juce::int64 seed)
+{
+    rng.setSeed (seed);
+    trailRng.setSeed (seed + 1);
+    engine.setSeed (seed + 2);
+}
+
 bool TraunwerkProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
 {
     return layouts.getMainOutputChannelSet() == juce::AudioChannelSet::stereo();
@@ -174,11 +197,15 @@ bool TraunwerkProcessor::isBusesLayoutSupported (const BusesLayout& layouts) con
 void TraunwerkProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
     sr = sampleRate;
+    for (int v = 0; v < numVoices; ++v) engine.setVoiceAudible (v, isAudible (v));
     engine.prepare (sampleRate, juce::jmax (64, samplesPerBlock));
     juce::dsp::ProcessSpec spec { sampleRate, (juce::uint32) juce::jmax (64, samplesPerBlock), 2 };
-    limiter.prepare (spec);
+    // settings first: prepare() then snaps the output gain to them. The other
+    // way round the limiter ramps from its -10 dB default, about +9 dB for the
+    // first millisecond after every prepare.
     limiter.setThreshold (-0.6f);
     limiter.setRelease (80.0f);
+    limiter.prepare (spec);
     absSample = 0;
     lastStep = -1;
     lastStepT = -1.0e9;
@@ -483,6 +510,8 @@ void TraunwerkProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::M
     if (n == 0) return;
 
     gatherSettings();
+    engine.syncSources();   // before any trigger: a fresh instance's first note needs its sound
+    for (int v = 0; v < numVoices; ++v) engine.setVoiceAudible (v, isAudible (v));
     engine.setKompost (pKompost->load());
     engine.setRecovery (pRecover->load());
     events.clear();
@@ -638,6 +667,7 @@ void TraunwerkProcessor::clearPattern()
 
 void TraunwerkProcessor::setSourceKeepAlive (int v, SourcePtr src)
 {
+    const juce::ScopedLock sl (storeLock);
     keepAlive.erase (std::remove_if (keepAlive.begin(), keepAlive.end(),
                                      [] (const SourcePtr& p) { return p.use_count() <= 1; }),
                      keepAlive.end());
@@ -663,6 +693,71 @@ bool TraunwerkProcessor::readFileMono (const juce::File& file, double maxSeconds
     return true;
 }
 
+//------------------------------------------------------------------------------
+juce::uint64 TraunwerkProcessor::checksumOf (const juce::MemoryBlock& b)
+{
+    // FNV-1a over the compressed bytes: FLAC returns silence for a damaged
+    // frame without reporting it, so damage has to be caught before decoding
+    juce::uint64 h = 1469598103934665603ull;
+    const auto* d = static_cast<const juce::uint8*> (b.getData());
+    for (size_t i = 0; i < b.getSize(); ++i) { h ^= d[i]; h *= 1099511628211ull; }
+    return h;
+}
+
+juce::MemoryBlock TraunwerkProcessor::encodeFlac (const juce::AudioBuffer<float>& audio, double rate)
+{
+    juce::MemoryBlock out;
+    {
+        juce::FlacAudioFormat flac;
+        std::unique_ptr<juce::OutputStream> os = std::make_unique<juce::MemoryOutputStream> (out, false);
+        auto w = flac.createWriterFor (os, juce::AudioFormatWriterOptions{}
+                                               .withSampleRate (rate)
+                                               .withNumChannels (1)
+                                               .withBitsPerSample (24));
+        if (w == nullptr) return {};
+        // FLAC is integer: keep the material inside full scale
+        juce::AudioBuffer<float> clipped (audio);
+        for (int i = 0; i < clipped.getNumSamples(); ++i)
+            clipped.setSample (0, i, juce::jlimit (-1.0f, 1.0f, clipped.getSample (0, i)));
+        if (! w->writeFromAudioSampleBuffer (clipped, 0, clipped.getNumSamples())) return {};
+    }   // writer flushed and closed here
+    return out;
+}
+
+bool TraunwerkProcessor::decodeFlac (const juce::MemoryBlock& data, juce::AudioBuffer<float>& out, double& rate)
+{
+    if (data.getSize() == 0) return false;
+    juce::FlacAudioFormat flac;
+    std::unique_ptr<juce::AudioFormatReader> r (flac.createReaderFor (new juce::MemoryInputStream (data, false), true));
+    if (r == nullptr || r->lengthInSamples <= 0 || r->lengthInSamples > (juce::int64) (r->sampleRate * 10.0)) return false;
+    rate = r->sampleRate;
+    out.setSize (1, (int) r->lengthInSamples);
+    return r->read (&out, 0, (int) r->lengthInSamples, 0, true, false);
+}
+
+void TraunwerkProcessor::installUserSource (int v, juce::AudioBuffer<float>&& audio, double rate,
+                                            const juce::String& name, const juce::String& path)
+{
+    auto flac = encodeFlac (audio, rate);   // once, when the sound arrives: saving is then a copy
+
+    auto src = std::make_shared<DrumSource>();
+    src->data = std::move (audio);
+    src->rate = rate;
+    src->name = name;
+
+    {
+        const juce::ScopedLock sl (storeLock);
+        auto& st = stored[(size_t) v];
+        st.user = true;
+        st.name = name;
+        st.path = path;
+        st.rate = rate;
+        st.flac = std::move (flac);
+        st.checksum = checksumOf (st.flac);
+    }
+    setSourceKeepAlive (v, src);
+}
+
 bool TraunwerkProcessor::loadVoiceSample (int v, const juce::File& file)
 {
     juce::AudioBuffer<float> mono; double rate = 48000.0;
@@ -676,20 +771,19 @@ bool TraunwerkProcessor::loadVoiceSample (int v, const juce::File& file)
     while (start < mono.getNumSamples() - 32 && std::abs (d[start]) < pk * 0.02f) ++start;
     start = juce::jmax (0, start - 16);
 
-    auto src = std::make_shared<DrumSource>();
-    src->data.setSize (1, mono.getNumSamples() - start);
-    src->data.copyFrom (0, 0, mono, 0, start, mono.getNumSamples() - start);
-    src->data.applyGain (0.9f / pk);
-    src->rate = rate;
-    src->name = file.getFileNameWithoutExtension();
-    voiceFiles[(size_t) v] = file;
-    setSourceKeepAlive (v, src);
+    juce::AudioBuffer<float> audio (1, mono.getNumSamples() - start);
+    audio.copyFrom (0, 0, mono, 0, start, mono.getNumSamples() - start);
+    audio.applyGain (0.9f / pk);
+    installUserSource (v, std::move (audio), rate, file.getFileNameWithoutExtension(), file.getFullPathName());
     return true;
 }
 
 void TraunwerkProcessor::resetVoiceSample (int v)
 {
-    voiceFiles[(size_t) v] = juce::File();
+    {
+        const juce::ScopedLock sl (storeLock);
+        stored[(size_t) v] = StoredSample();
+    }
     setSourceKeepAlive (v, builtIn[(size_t) v]);
 }
 
@@ -699,17 +793,19 @@ juce::String TraunwerkProcessor::getVoiceSourceName (int v) const
     return s != nullptr ? s->name : juce::String();
 }
 
+juce::String TraunwerkProcessor::getVoiceSourcePath (int v) const
+{
+    const juce::ScopedLock sl (storeLock);
+    return stored[(size_t) v].path;
+}
+
 void TraunwerkProcessor::installAbdruck (const AbdruckResult& r, bool setPattern)
 {
     for (int v = 0; v < numVoices; ++v)
     {
         if (! r.hasSlice[(size_t) v] || isLocked (v)) continue;
-        auto src = std::make_shared<DrumSource>();
-        src->data = r.slices[(size_t) v];
-        src->rate = abdruckRate;
-        src->name = "~" + abdruckFile.getFileNameWithoutExtension();
-        voiceFiles[(size_t) v] = juce::File();
-        setSourceKeepAlive (v, src);
+        juce::AudioBuffer<float> slice (r.slices[(size_t) v]);
+        installUserSource (v, std::move (slice), abdruckRate, "~" + getAbdruckName(), {});
     }
 
     if (r.hasGroove)
@@ -731,6 +827,7 @@ void TraunwerkProcessor::installAbdruck (const AbdruckResult& r, bool setPattern
         }
     }
 
+    const juce::ScopedLock sl (storeLock);
     abdruckInfo = juce::String (r.numOnsets) + " onsets"
                 + (r.hasGroove ? juce::String::fromUTF8 (" \xc2\xb7 ") + juce::String (r.bpm, 1) + " bpm" : juce::String());
 }
@@ -741,11 +838,64 @@ bool TraunwerkProcessor::loadAbdruck (const juce::File& file)
     if (! readFileMono (file, 60.0, mono, rate)) return false;
     const auto r = Abdruck::analyse (mono, rate);
     if (! r.valid) return false;
-    abdruckFile = file;
+    {
+        const juce::ScopedLock sl (storeLock);
+        abdruckName = file.getFileNameWithoutExtension();
+    }
     abdruckRate = rate;
     installAbdruck (r, true);
     presetChangeCount.fetch_add (1);
     return true;
+}
+
+void TraunwerkProcessor::restoreStoredSamples (const juce::ValueTree& samples)
+{
+    std::array<bool, numVoices> seen {};
+    for (const auto& c : samples)
+    {
+        if (! c.hasType ("S")) continue;
+        const int v = (int) c.getProperty ("voice", -1);
+        if (! juce::isPositiveAndBelow (v, numVoices)) continue;
+        seen[(size_t) v] = true;
+
+        StoredSample st;
+        st.user = true;
+        st.name = c["name"].toString();
+        st.path = c["path"].toString();
+        st.rate = (double) c.getProperty ("rate", 48000.0);
+        st.flac.fromBase64Encoding (c["data"].toString());
+        st.checksum = (juce::uint64) c["crc"].toString().getHexValue64();
+
+        juce::AudioBuffer<float> audio; double rate = st.rate;
+        const bool intact = st.flac.getSize() > 0 && checksumOf (st.flac) == st.checksum;
+        if (intact && decodeFlac (st.flac, audio, rate))
+        {
+            auto src = std::make_shared<DrumSource>();
+            src->data = std::move (audio);
+            src->rate = rate;
+            src->name = st.name;
+            { const juce::ScopedLock sl (storeLock); stored[(size_t) v] = st; }
+            setSourceKeepAlive (v, src);
+            continue;
+        }
+
+        // damaged or missing audio: the original file, if it is still there
+        const juce::File f (st.path);
+        if (f.existsAsFile() && loadVoiceSample (v, f)) continue;
+
+        // otherwise: built-in sound, but keep the record (name, path and the
+        // payload) so that saving the project again does not finish the job
+        auto src = std::make_shared<DrumSource>();
+        src->data = builtIn[(size_t) v]->data;
+        src->rate = builtIn[(size_t) v]->rate;
+        src->name = st.name + " (not restored)";
+        { const juce::ScopedLock sl (storeLock); stored[(size_t) v] = st; }
+        setSourceKeepAlive (v, src);
+    }
+
+    // a voice without an entry plays its built-in sound
+    for (int v = 0; v < numVoices; ++v)
+        if (! seen[(size_t) v]) resetVoiceSample (v);
 }
 
 //==============================================================================
@@ -791,7 +941,7 @@ void TraunwerkProcessor::randomize()
     if (trail.empty() || ! trail[(size_t) nearest].approxEquals (before))
         trail.push_back (before);
 
-    juce::Random r;
+    auto& r = trailRng;
     for (int v = 0; v < numVoices; ++v)
     {
         if (isLocked (v)) continue;
@@ -939,8 +1089,29 @@ void TraunwerkProcessor::getStateInformation (juce::MemoryBlock& dest)
         ln.add (juce::String (getLength (v)));
         lk.add (isLocked (v) ? "1" : "0");
         for (int j = 0; j < numVoices; ++j) my.add (juce::String (getMyzel (v, j), 3));
-        twState.setProperty ("sample" + juce::String (v), voiceFiles[(size_t) v].getFullPathName(), nullptr);
     }
+
+    // the sounds themselves travel with the project (FLAC, Base64)
+    juce::ValueTree samples ("SAMPLES");
+    {
+        const juce::ScopedLock sl (storeLock);
+        for (int v = 0; v < numVoices; ++v)
+        {
+            const auto& st = stored[(size_t) v];
+            if (! st.user) continue;
+            juce::ValueTree c ("S");
+            c.setProperty ("voice", v, nullptr);
+            c.setProperty ("name", st.name, nullptr);
+            c.setProperty ("path", st.path, nullptr);
+            c.setProperty ("rate", st.rate, nullptr);
+            c.setProperty ("crc", juce::String::toHexString ((juce::int64) st.checksum), nullptr);
+            c.setProperty ("data", st.flac.toBase64Encoding(), nullptr);
+            samples.addChild (c, -1, nullptr);
+        }
+        twState.setProperty ("abdruckName", abdruckName, nullptr);
+        twState.setProperty ("abdruckInfo", abdruckInfo, nullptr);
+    }
+    twState.addChild (samples, -1, nullptr);
     twState.setProperty ("lens", ln.joinIntoString (","), nullptr);
     twState.setProperty ("locks", lk.joinIntoString (","), nullptr);
     twState.setProperty ("myzel", my.joinIntoString (","), nullptr);
@@ -949,7 +1120,6 @@ void TraunwerkProcessor::getStateInformation (juce::MemoryBlock& dest)
     for (int s = 0; s < numSteps; ++s) { go[s] = grooveOffset[(size_t) s].load(); ga[s] = grooveAccent[(size_t) s].load(); }
     twState.setProperty ("grooveOff", csv (go, numSteps), nullptr);
     twState.setProperty ("grooveAcc", csv (ga, numSteps), nullptr);
-    twState.setProperty ("abdruck", abdruckFile.getFullPathName(), nullptr);
     twState.setProperty ("program", currentProgram, nullptr);
     twState.setProperty ("selected", selectedVoice, nullptr);
 
@@ -987,18 +1157,6 @@ void TraunwerkProcessor::setStateInformation (const void* data, int size)
     go.addTokens (twState["grooveOff"].toString(), ",", "");
     ga.addTokens (twState["grooveAcc"].toString(), ",", "");
 
-    // ABDRUCK first, then individual samples on top
-    const juce::File abd (twState["abdruck"].toString());
-    if (abd.existsAsFile())
-    {
-        juce::AudioBuffer<float> mono; double rate = 48000.0;
-        if (readFileMono (abd, 60.0, mono, rate))
-        {
-            const auto r = Abdruck::analyse (mono, rate);
-            if (r.valid) { abdruckFile = abd; abdruckRate = rate; installAbdruck (r, false); }
-        }
-    }
-
     for (int v = 0; v < numVoices; ++v)
     {
         if (v < ln.size()) setLength (v, ln[v].getIntValue());
@@ -1008,9 +1166,45 @@ void TraunwerkProcessor::setStateInformation (const void* data, int size)
             const int i = v * numVoices + j;
             if (i < my.size()) setMyzel (v, j, my[i].getFloatValue());
         }
-        const juce::File f (twState["sample" + juce::String (v)].toString());
-        if (f.existsAsFile()) loadVoiceSample (v, f);
     }
+
+    {
+        const juce::ScopedLock sl (storeLock);
+        abdruckName = twState["abdruckName"].toString();
+        abdruckInfo = twState["abdruckInfo"].toString();
+    }
+
+    const auto samples = twState.getChildWithName ("SAMPLES");
+    if (samples.isValid())
+    {
+        restoreStoredSamples (samples);
+    }
+    else
+    {
+        // projects saved by builds before the sounds were embedded: paths only
+        for (int v = 0; v < numVoices; ++v) resetVoiceSample (v);
+        const juce::File abd (twState["abdruck"].toString());
+        if (abd.existsAsFile())
+        {
+            juce::AudioBuffer<float> mono; double rate = 48000.0;
+            if (readFileMono (abd, 60.0, mono, rate))
+            {
+                const auto r = Abdruck::analyse (mono, rate);
+                if (r.valid)
+                {
+                    { const juce::ScopedLock sl (storeLock); abdruckName = abd.getFileNameWithoutExtension(); }
+                    abdruckRate = rate;
+                    installAbdruck (r, false);
+                }
+            }
+        }
+        for (int v = 0; v < numVoices; ++v)
+        {
+            const juce::File f (twState["sample" + juce::String (v)].toString());
+            if (f.existsAsFile()) loadVoiceSample (v, f);
+        }
+    }
+
     for (int s = 0; s < numSteps; ++s)
     {
         if (s < go.size()) grooveOffset[(size_t) s].store (go[s].getFloatValue());

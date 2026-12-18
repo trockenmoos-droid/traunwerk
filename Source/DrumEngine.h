@@ -68,10 +68,14 @@ public:
     /** Called from the message thread; the swap is picked up at the next block. */
     void setSource (int voice, SourcePtr src);
     SourcePtr getSource (int voice) const;
+    /** Audio thread: take over sources set since the last block. */
+    void syncSources();
 
     void setKompost (float amount)         { kompostAmt = amount; }
     void setRecovery (float seconds)       { recoverySec = juce::jmax (0.05f, seconds); }
     void requestFreshCompost()             { freshRequested.store (true); }
+    void setVoiceAudible (int v, bool on)   { gainTarget[(size_t) v] = on ? 1.0f : 0.0f; }
+    void setSeed (juce::int64 s)           { rng.setSeed (s); }
 
     void trigger (int voice, float velocity, const VoiceSettings&, int kind);
 
@@ -177,5 +181,6 @@ private:
     int   lastBin = -1;
 
     std::array<float, 1024> window {};
-    juce::Random rng { 0x9a1e };   // fixed seed: reproducible renders (the music is still random)
+    juce::Random rng;              // seeded randomly; the render test sets a fixed seed
+    std::array<float, tw::numVoices> gainTarget {}, gainNow {};
 };

@@ -55,6 +55,9 @@ namespace tw
         return "v" + juce::String (v + 1) + "_" + voiceSpecs[p].id;
     }
 
+    inline juce::String muteId (int v) { return "v" + juce::String (v + 1) + "_mute"; }
+    inline juce::String soloId (int v) { return "v" + juce::String (v + 1) + "_solo"; }
+
     /** Per-voice factory defaults that differ from the generic spec. */
     inline float voiceDefault (int v, int p)
     {

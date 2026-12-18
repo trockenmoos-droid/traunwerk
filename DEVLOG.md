@@ -107,6 +107,40 @@ sequencer was missing: control over time itself.
   reproducible. Before that, one run in five or six failed somewhere on
   chance alone, which would have made CI red for nothing.
 
+## 7. Before release (18 Dec 2026)
+
+Four changes chosen for v1.0.0, and two bugs the new tests turned up:
+
+- **Samples travel with the project.** Until now loaded samples and the
+  ABDRUCK kit were stored as file paths, so a moved project lost its sounds.
+  Each non-built-in voice is now saved as 24-bit FLAC in Base64 with a
+  checksum (FLAC plays a damaged frame as silence without reporting it).
+  Tests: a sample loaded, saved, the file deleted, restored in a new
+  instance. The hit is bit-identical, and a deliberately damaged payload
+  comes back labelled "(not restored)". The whole ABDRUCK kit restores
+  without the recording (~130 kB per project).
+- **MUTE / SOLO** per row, automatable, applied as a 5 ms gain ramp on the
+  voice's output, so the generative parts keep running underneath.
+- **Real randomness per instance.** The fixed seed from section 6 moved into
+  the test (`setRandomSeed`). The plugin itself seeds randomly again, so two
+  instances or two sessions no longer play the same grains.
+- **JUCE 8.0.15, macOS 26 runners, ad-hoc codesign, host check in CI**, the
+  same as the newer trockenmoos plugins.
+
+The determinism test (same seed, same hit) failed at first. Tracking that
+down found two real bugs:
+
+1. **A fresh instance dropped its first note.** New sounds were handed to the
+   audio thread at the start of rendering, but the MIDI note at sample 0 was
+   triggered before that, with no sound loaded yet. Sources are now taken
+   over at the top of the block, before any trigger.
+2. **A +9 dB bump for 1 ms after every prepare.** The limiter's threshold was
+   set after `prepare()`, so its output gain ramped down from the default
+   −10 dB setting. Settings now come first, then `prepare()` snaps the gain.
+
+Also: the mute ramp now starts at the current mute state after `prepare()`
+instead of fading in.
+
 ## Numbers at release (one run of the render test)
 
 | Check | Result |
@@ -120,4 +154,6 @@ sequencer was missing: control over time itself.
 | BROTKRUMEN | 6 crumbs after 5 throws, exact return to crumb 0 |
 | ABDRUCK | 124.1 bpm (true 124); swing 0.20 → 0.12–0.20 over six runs |
 | 3 min torture run | finite, level constant, 7 % CPU |
+| Samples in project | restored hit identical (0.00000); damage detected; ABDRUCK kit 8/8 |
+| MUTE / SOLO | all muted: silence; solo beats mute |
 | TRAUNFALL | downbeats ±0.02 ms, 64/64 steps; STOTTERN 1: 47 ratchet hits on 32 steps; ZERFASERN: attack difference 0.00 → 0.2–0.55 |

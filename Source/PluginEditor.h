@@ -44,13 +44,15 @@ public:
     std::function<void (int)> onLoadSample;
     std::array<float, tw::numVoices> flash {};
 
-    static constexpr int headerH = 22, nameW = 118, cellW = 36, rowH = 42;
+    static constexpr int headerH = 22, nameW = 140, cellW = 36, rowH = 42;
 
 private:
     int rowAt (int y) const;
     int colAt (int x) const;
     juce::Rectangle<float> cellRect (int v, int c) const;
     juce::Rectangle<float> lockRect (int v) const;
+    juce::Rectangle<float> muteRect (int v) const;
+    juce::Rectangle<float> soloRect (int v) const;
 
     TraunwerkProcessor& proc;
     int dragValue = -1, dragRow = -1;

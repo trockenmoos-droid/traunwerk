@@ -1,7 +1,8 @@
 name: build
 
-# Builds TRAUNWERK on all three platforms and uploads the plugins as artifacts.
-# Push a tag like v0.2.0 to also attach them to a GitHub release.
+# Builds TRAUNWERK on all three platforms, loads each VST3 the way a DAW does,
+# runs the offline render test on Linux and uploads one zip per platform.
+# Push a tag like v1.0.0 to publish those zips as a GitHub release.
 
 on:
   push:
@@ -9,6 +10,9 @@ on:
     tags: ['v*']
   pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -18,74 +22,85 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
-            name: Windows
-          - os: macos-latest
-            name: macOS
-          - os: ubuntu-22.04
-            name: Linux
+          - { name: Windows, os: windows-latest, artefact: TRAUNWERK-Windows-x64 }
+          - { name: macOS,   os: macos-26,       artefact: TRAUNWERK-macOS-Universal }
+          - { name: Linux,   os: ubuntu-24.04,   artefact: TRAUNWERK-Linux-x64 }
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Linux dependencies
+      - name: Linux dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            libasound2-dev libjack-jackd2-dev libfreetype6-dev libfontconfig1-dev \
-            libx11-dev libxcomposite-dev libxcursor-dev libxext-dev libxinerama-dev \
-            libxrandr-dev libxrender-dev libglu1-mesa-dev mesa-common-dev ninja-build
-
-      - name: Cache JUCE
-        uses: actions/cache@v4
-        with:
-          path: build/_deps
-          key: ${{ runner.os }}-juce-8.0.4
+          sudo apt-get install -y libasound2-dev libjack-jackd2-dev libx11-dev libxrandr-dev libxinerama-dev \
+            libxcursor-dev libxcomposite-dev libxext-dev libxrender-dev libfreetype-dev libfontconfig1-dev \
+            libgl1-mesa-dev libglu1-mesa-dev ninja-build xvfb
 
       - name: Configure
-        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DCOPY_PLUGIN_AFTER_BUILD=OFF
-
-      - name: Build
-        run: cmake --build build --config Release --parallel 4
-
-      # The artefacts folder holds one subfolder per format.
-      - name: Collect
         shell: bash
         run: |
-          mkdir -p dist
-          cp -R build/Traunwerk_artefacts/Release/* dist/ 2>/dev/null || \
-          cp -R build/Traunwerk_artefacts/* dist/
-          rm -rf dist/Standalone 2>/dev/null || true
+          if [ "$RUNNER_OS" == "Linux" ]; then GEN="-G Ninja"; else GEN=""; fi
+          cmake -B build $GEN -DCMAKE_BUILD_TYPE=Release -DTRAUNWERK_BUILD_TESTS=ON -DCOPY_PLUGIN_AFTER_BUILD=OFF
 
-      # Linux also runs the offline render test: every preset and every
-      # feature is measured against a control (see tests/RenderTest.cpp).
-      - name: Render test
-        if: runner.os == 'Linux'
+      - name: Build
+        shell: bash
         run: |
-          cmake -B build-test -G Ninja -DCMAKE_BUILD_TYPE=Release -DTRAUNWERK_BUILD_TESTS=ON -DCOPY_PLUGIN_AFTER_BUILD=OFF
-          cmake --build build-test --target TraunwerkRender --parallel 4
-          ./build-test/TraunwerkRender_artefacts/Release/TraunwerkRender render
+          TARGETS="--target Traunwerk_VST3 --target Traunwerk_Standalone --target TraunwerkHostCheck"
+          if [ "$RUNNER_OS" == "macOS" ]; then TARGETS="$TARGETS --target Traunwerk_AU"; fi
+          if [ "$RUNNER_OS" == "Linux" ]; then TARGETS="$TARGETS --target Traunwerk_LV2 --target TraunwerkRender"; fi
+          cmake --build build --config Release $TARGETS --parallel 4
+
+      - name: Test
+        shell: bash
+        run: |
+          ART="build/Traunwerk_artefacts/Release"
+          HC=$(find build -type f \( -name "TraunwerkHostCheck" -o -name "TraunwerkHostCheck.exe" \) | head -1)
+          if [ "$RUNNER_OS" == "Linux" ]; then
+            xvfb-run -a "$HC" "$ART/VST3/Traunwerk.vst3"
+            R=$(find build -type f -name "TraunwerkRender" | head -1)
+            xvfb-run -a "$R" render
+          elif [ "$RUNNER_OS" == "macOS" ]; then
+            codesign --force --deep -s - "$ART/VST3/Traunwerk.vst3"
+            "$HC" "$ART/VST3/Traunwerk.vst3"
+          else
+            "$HC" "$ART/VST3/Traunwerk.vst3"
+          fi
+
+      - name: Package
+        shell: bash
+        run: |
+          OUT="dist/${{ matrix.artefact }}"
+          mkdir -p "$OUT"
+          ART="build/Traunwerk_artefacts/Release"
+          cp -R "$ART/VST3/Traunwerk.vst3" "$OUT/"
+          if [ "$RUNNER_OS" == "macOS" ]; then
+            cp -R "$ART/AU/Traunwerk.component" "$OUT/"
+            cp -R "$ART/Standalone/Traunwerk.app" "$OUT/"
+            # ad-hoc signature so Apple Silicon hosts will load the bundles
+            codesign --force --deep -s - "$OUT/Traunwerk.vst3" "$OUT/Traunwerk.component" "$OUT/Traunwerk.app"
+          elif [ "$RUNNER_OS" == "Windows" ]; then
+            cp "$ART/Standalone/Traunwerk.exe" "$OUT/"
+          else
+            cp -R "$ART/LV2/Traunwerk.lv2" "$OUT/"
+            cp "$ART/Standalone/Traunwerk" "$OUT/"
+          fi
+          cp README.md "$OUT/"
+          cd dist && cmake -E tar cf "${{ matrix.artefact }}.zip" --format=zip "${{ matrix.artefact }}"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Traunwerk-${{ matrix.name }}
-          path: dist/
+          name: ${{ matrix.artefact }}
+          path: dist/${{ matrix.artefact }}.zip
 
   release:
     needs: build
-    if: startsWith(github.ref, 'refs/tags/')
-    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
-        with:
-          path: artifacts
-
-      - name: Zip per platform
-        run: |
-          cd artifacts
-          for d in */; do zip -r "../${d%/}.zip" "$d"; done
-
+        with: { path: dist }
       - uses: softprops/action-gh-release@v2
         with:
-          files: '*.zip'
+          files: dist/**/*.zip
+          generate_release_notes: true

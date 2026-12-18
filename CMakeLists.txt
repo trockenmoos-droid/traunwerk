@@ -2,8 +2,10 @@ cmake_minimum_required(VERSION 3.22)
 
 # Universal binary on macOS. Must be set before project().
 if(APPLE)
-    set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "macOS architectures")
-    set(CMAKE_OSX_DEPLOYMENT_TARGET "10.13" CACHE STRING "macOS deployment target")
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "" FORCE)
+    if(NOT CMAKE_OSX_ARCHITECTURES)
+        set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "" FORCE)
+    endif()
 endif()
 
 project(Traunwerk VERSION 1.0.0)
@@ -17,14 +19,20 @@ if(MSVC)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
 
-include(FetchContent)
-FetchContent_Declare(
-    JUCE
-    GIT_REPOSITORY https://github.com/juce-framework/JUCE.git
-    GIT_TAG        8.0.4
-    GIT_SHALLOW    TRUE
-)
-FetchContent_MakeAvailable(JUCE)
+option(COPY_PLUGIN_AFTER_BUILD "Install the plug-in into the user plug-in folders after building" ON)
+set(TRAUNWERK_JUCE_PATH "" CACHE PATH "Path to a local JUCE checkout (otherwise JUCE 8.0.15 is fetched)")
+if(TRAUNWERK_JUCE_PATH)
+    add_subdirectory(${TRAUNWERK_JUCE_PATH} JUCE EXCLUDE_FROM_ALL)
+else()
+    include(FetchContent)
+    FetchContent_Declare(
+        JUCE
+        GIT_REPOSITORY https://github.com/juce-framework/JUCE.git
+        GIT_TAG        8.0.15
+        GIT_SHALLOW    TRUE
+    )
+    FetchContent_MakeAvailable(JUCE)
+endif()
 
 # VST3 and Standalone everywhere; AU only on macOS; LV2 on Linux.
 set(TRAUNWERK_FORMATS VST3 Standalone)
@@ -58,7 +66,7 @@ juce_add_plugin(Traunwerk
     NEEDS_MIDI_OUTPUT        FALSE
     IS_MIDI_EFFECT           FALSE
     EDITOR_WANTS_KEYBOARD_FOCUS FALSE
-    COPY_PLUGIN_AFTER_BUILD  TRUE
+    COPY_PLUGIN_AFTER_BUILD  ${COPY_PLUGIN_AFTER_BUILD}
     VST3_CATEGORIES          "Instrument" "Drum"
     AU_MAIN_TYPE             "kAudioUnitType_MusicDevice"
 )
@@ -109,4 +117,13 @@ if(TRAUNWERK_BUILD_TESTS)
         juce::juce_dsp
         juce::juce_recommended_config_flags
     )
+
+    # Loads the built VST3 the way a DAW does (runs in CI on every platform).
+    juce_add_console_app(TraunwerkHostCheck PRODUCT_NAME "TraunwerkHostCheck")
+    target_sources(TraunwerkHostCheck PRIVATE tests/HostCheck.cpp)
+    target_compile_definitions(TraunwerkHostCheck PRIVATE
+        JUCE_PLUGINHOST_VST3=1 JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+    target_link_libraries(TraunwerkHostCheck PRIVATE
+        juce::juce_audio_processors juce::juce_audio_utils
+        juce::juce_recommended_config_flags)
 endif()
