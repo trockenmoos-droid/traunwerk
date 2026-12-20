@@ -667,7 +667,12 @@ int main (int argc, char** argv)
     // ---------------------------------------------------------------------
     std::printf ("\n== screenshot ==\n");
     {
-        for (int v = 0; v < numVoices; ++v) proc->resetVoiceSample (v);
+        // a fresh instance, so nothing from the tests above shows up in the picture
+        proc->setPlayHead (nullptr);
+        proc = std::make_unique<TraunwerkProcessor>();
+        proc->setPlayHead (&head);
+        proc->setPlayConfigDetails (0, 2, sr, block);
+        proc->setRandomSeed (0x7ac0);
         prep (*proc, head, (int) presets.size() - 1);   // Traunfall: shows every panel active
         proc->setParam (id::kompost, 0.3f);
         proc->randomize(); proc->randomize(); proc->scrubTrail (0.6f);
