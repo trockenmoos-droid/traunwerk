@@ -122,6 +122,15 @@ if(TRAUNWERK_BUILD_TESTS)
         juce::juce_recommended_config_flags
     )
 
+    # Films the editor while it plays (frames + audio) for teaser videos.
+    juce_add_console_app(TraunwerkCapture PRODUCT_NAME "TraunwerkCapture")
+    target_sources(TraunwerkCapture PRIVATE tests/Capture.cpp ${TRAUNWERK_SOURCES})
+    target_compile_definitions(TraunwerkCapture PRIVATE
+        JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_DISPLAY_SPLASH_SCREEN=0 JUCE_STANDALONE_APPLICATION=1
+        JucePlugin_Name="Traunwerk" JucePlugin_IsSynth=1 JucePlugin_VersionString="${PROJECT_VERSION}"
+        JUCE_MODAL_LOOPS_PERMITTED=1)
+    target_link_libraries(TraunwerkCapture PRIVATE juce::juce_audio_utils juce::juce_dsp juce::juce_recommended_config_flags)
+
     # Loads the built VST3 the way a DAW does (runs in CI on every platform).
     juce_add_console_app(TraunwerkHostCheck PRODUCT_NAME "TraunwerkHostCheck")
     target_sources(TraunwerkHostCheck PRIVATE tests/HostCheck.cpp)
