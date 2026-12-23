@@ -85,7 +85,7 @@ jobs:
             cp -R "$ART/LV2/Traunwerk.lv2" "$OUT/"
             cp "$ART/Standalone/Traunwerk" "$OUT/"
           fi
-          cp README.md "$OUT/"
+          cp README.md LICENSE "$OUT/"
           cd dist && cmake -E tar cf "${{ matrix.artefact }}.zip" --format=zip "${{ matrix.artefact }}"
 
       - uses: actions/upload-artifact@v7
